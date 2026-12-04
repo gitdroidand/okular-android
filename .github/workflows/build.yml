@@ -24,6 +24,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Restore Craft cache
+        id: craft-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/craft-root
+          key: okular-armv7-craft-v1
+          restore-keys: |
+            okular-armv7-craft-
 
       - name: Prepare directories
         run: |
@@ -45,10 +57,44 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" \
             -v "$RUNNER_TEMP/craft-root:/home/user/CraftRoot" \
             -w /workspace \
+            -e GITHUB_REF_NAME \
+            -e GITHUB_HEAD_REF \
+            -e GITHUB_SHA \
+            -e GITHUB_EVENT_NAME \
             "$IMAGE" \
             bash -eo pipefail -c '
 
               ROOT=/home/user/CraftRoot
+
+              echo "=== Fix Git repository ownership ==="
+
+              git config --global --add safe.directory /workspace
+
+              BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+
+              if [ -z "$BRANCH" ]; then
+                echo "Git branch name is empty."
+                exit 1
+              fi
+
+              git -C /workspace checkout -B "$BRANCH" "$GITHUB_SHA"
+
+              if git -C /workspace fetch --no-tags origin \
+                "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then
+                echo "Remote branch fetched."
+              else
+                echo "Remote branch unavailable; using current commit."
+                git -C /workspace update-ref \
+                  "refs/remotes/origin/$BRANCH" "$GITHUB_SHA"
+              fi
+
+              git -C /workspace config "branch.$BRANCH.remote" origin
+              git -C /workspace config "branch.$BRANCH.merge" "refs/heads/$BRANCH"
+
+              echo "=== Verify Git upstream ==="
+
+              git -C /workspace rev-parse --symbolic-full-name "@{u}"
+              git -C /workspace status
 
               echo "=== Detect Android SDK and NDK ==="
 
@@ -75,21 +121,30 @@ jobs:
               test -d "$ANDROID_NDK"
               test -d "$ANDROID_SDK_ROOT"
 
-              echo "=== Bootstrap Craft for ARM32 ==="
+              echo "=== Bootstrap or reuse Craft ==="
 
-              curl -fsSL \
-                https://invent.kde.org/packaging/craft/-/raw/master/setup/CraftBootstrap.py \
-                -o /tmp/CraftBootstrap.py
+              if [ -f "$ROOT/craft/craftenv.sh" ] && \
+                 [ -f "$ROOT/etc/CraftSettings.ini" ]; then
 
-              # Bootstrap architecture choices:
-              # 0 = arm32
-              # 1 = arm64
-              # 2 = x86_32
-              # 3 = x86_64
-              # Second empty input accepts colored logs.
+                echo "Existing Craft installation found."
 
-              printf "0\n\n" | python3 /tmp/CraftBootstrap.py \
-                --prefix "$ROOT"
+              else
+
+                echo "Craft installation not found. Bootstrapping."
+
+                curl -fsSL \
+                  https://invent.kde.org/packaging/craft/-/raw/master/setup/CraftBootstrap.py \
+                  -o /tmp/CraftBootstrap.py
+
+                # 0 = ARM32
+                # 1 = ARM64
+                # 2 = x86_32
+                # 3 = x86_64
+
+                printf "0\n\n" | python3 /tmp/CraftBootstrap.py \
+                  --prefix "$ROOT"
+
+              fi
 
               echo "=== Activate Craft ==="
 
@@ -149,7 +204,7 @@ jobs:
 
               if [ -z "$APK" ]; then
                 echo "Okular APK not found."
-                find "$ROOT/tmp" -maxdepth 2 -type f
+                find "$ROOT/tmp" -maxdepth 3 -type f
                 exit 1
               fi
 
@@ -188,15 +243,17 @@ jobs:
               KEYSTORE="$ROOT/tmp/okular-debug.keystore"
               ALIGNED="$ROOT/tmp/okular-aligned.apk"
 
-              keytool -genkeypair \
-                -keystore "$KEYSTORE" \
-                -storepass android \
-                -keypass android \
-                -alias okular \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Okular ARMv7"
+              if [ ! -f "$KEYSTORE" ]; then
+                keytool -genkeypair \
+                  -keystore "$KEYSTORE" \
+                  -storepass android \
+                  -keypass android \
+                  -alias okular \
+                  -keyalg RSA \
+                  -keysize 2048 \
+                  -validity 10000 \
+                  -dname "CN=Okular ARMv7"
+              fi
 
               "$ZIPALIGN" -f -p 4 "$APK" "$ALIGNED"
 
@@ -212,6 +269,14 @@ jobs:
 
               echo "=== BUILD SUCCESSFUL ==="
             '
+
+      - name: Save Craft cache
+        if: always() && steps.craft-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/craft-root
+          key: okular-armv7-craft-v1
 
       - name: Upload APK
         if: success()
