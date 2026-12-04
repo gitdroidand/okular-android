@@ -141,7 +141,11 @@ jobs:
           fi
 
           echo "=== Activate Craft ==="
+          # Craft's activation script references optional variables before
+          # initializing them. Do not let Bash nounset abort the environment setup.
+          set +u
           source "$ROOT/craft/craftenv.sh"
+          set -u
 
           echo "=== Verify Craft configuration ==="
           craft --version
