@@ -35,14 +35,11 @@ jobs:
 
           BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
 
-          echo "Branch: $BRANCH"
-
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             git fetch origin \
               "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-${{ github.event.pull_request.number }}"
-            
-            git branch --set-upstream-to="origin/pr-${{ github.event.pull_request.number }}" \
-              "$BRANCH" || true
+
+            git branch --set-upstream-to="origin/pr-${{ github.event.pull_request.number }}" "$BRANCH" || true
           else
             git fetch origin \
               "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
@@ -50,7 +47,6 @@ jobs:
             git branch --set-upstream-to="origin/$BRANCH" "$BRANCH"
           fi
 
-          echo "=== Verify Git upstream ==="
           git rev-parse --symbolic-full-name '@{u}'
           git status
 
@@ -67,17 +63,25 @@ jobs:
         run: |
           mkdir -p artifacts
           mkdir -p "$RUNNER_TEMP/craft-root"
-          chmod 777 "$RUNNER_TEMP/craft-root"
+          chmod -R a+rwX "$RUNNER_TEMP/craft-root"
+          chmod 777 artifacts
 
       - name: Build Okular Mobile
+        id: build
         shell: bash
         run: |
-          set -eo pipefail
+          set -uo pipefail
 
           IMAGE="invent-registry.kde.org/sysadmin/ci-images/android-qt611"
 
           docker pull "$IMAGE"
 
+          # Remove stale APK outputs from a restored cache.
+          rm -f "$RUNNER_TEMP/craft-root/tmp/okularkirigami-armeabi-v7a.apk"
+          rm -f "$RUNNER_TEMP/craft-root/tmp/Okular-ARMv7.apk"
+          rm -f "$RUNNER_TEMP/craft-root/tmp/Okular-ARMv7-unsigned.apk"
+
+          set +e
           docker run --rm \
             --init \
             -v "$GITHUB_WORKSPACE:/workspace" \
@@ -88,195 +92,198 @@ jobs:
             -e GITHUB_SHA \
             -e GITHUB_EVENT_NAME \
             "$IMAGE" \
-            bash -eo pipefail -c '
+            bash -s <<'CONTAINER_SCRIPT'
 
-              ROOT=/home/user/CraftRoot
+          set -euo pipefail
 
-              echo "=== Configure Git safe directory ==="
+          ROOT=/home/user/CraftRoot
 
-              git config --global --add safe.directory /workspace
+          echo "=== Configure Git safe directory ==="
+          git config --global --add safe.directory /workspace
 
-              echo "=== Verify Git repository ==="
+          echo "=== Verify Git repository ==="
+          git -C /workspace rev-parse --show-toplevel
+          git -C /workspace rev-parse --symbolic-full-name '@{u}'
 
-              git -C /workspace rev-parse --show-toplevel
-              git -C /workspace rev-parse --symbolic-full-name "@{u}"
-              git -C /workspace status
+          echo "=== Detect Android SDK and NDK ==="
 
-              echo "=== Detect Android SDK and NDK ==="
+          NDK_SOURCE=$(
+            find /opt /usr/local /home/user /usr/lib/android-sdk \
+              -path "*/ndk/*/source.properties" \
+              -type f -print -quit 2>/dev/null || true
+          )
 
-              env | grep -Ei "ANDROID|NDK" || true
+          if [ -z "$NDK_SOURCE" ]; then
+            echo "Android NDK not found."
+            exit 1
+          fi
 
-              NDK_SOURCE=$(
-                find /opt /usr/local /home/user /usr/lib/android-sdk \
-                  -path "*/ndk/*/source.properties" \
-                  -type f -print -quit 2>/dev/null || true
-              )
+          export ANDROID_NDK="$(dirname "$NDK_SOURCE")"
+          export ANDROID_SDK_ROOT="$(dirname "$(dirname "$ANDROID_NDK")")"
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
 
-              if [ -z "$NDK_SOURCE" ]; then
-                echo "Android NDK not found in container."
-                exit 1
-              fi
+          echo "SDK: $ANDROID_SDK_ROOT"
+          echo "NDK: $ANDROID_NDK"
 
-              export ANDROID_NDK="$(dirname "$NDK_SOURCE")"
-              export ANDROID_SDK_ROOT="$(dirname "$(dirname "$ANDROID_NDK")")"
-              export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          echo "=== Bootstrap or reuse Craft ==="
 
-              echo "SDK: $ANDROID_SDK_ROOT"
-              echo "NDK: $ANDROID_NDK"
+          if [ ! -f "$ROOT/craft/craftenv.sh" ] || \
+             [ ! -f "$ROOT/etc/CraftSettings.ini" ]; then
 
-              test -d "$ANDROID_NDK"
-              test -d "$ANDROID_SDK_ROOT"
+            curl -fsSL \
+              https://invent.kde.org/packaging/craft/-/raw/master/setup/CraftBootstrap.py \
+              -o /tmp/CraftBootstrap.py
 
-              echo "=== Bootstrap or reuse Craft ==="
+            printf "0\n\n" | python3 /tmp/CraftBootstrap.py \
+              --prefix "$ROOT"
+          fi
 
-              if [ -f "$ROOT/craft/craftenv.sh" ] && \
-                 [ -f "$ROOT/etc/CraftSettings.ini" ]; then
+          echo "=== Activate Craft ==="
+          source "$ROOT/craft/craftenv.sh"
 
-                echo "Existing Craft installation found."
+          echo "=== Verify Craft configuration ==="
+          craft --version
 
-              else
+          grep -q "^ABI = android-clang-arm32$" \
+            "$ROOT/etc/CraftSettings.ini"
 
-                echo "Craft installation not found. Bootstrapping."
+          echo "=== Verify Android toolchain ==="
+          test -x "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
 
-                curl -fsSL \
-                  https://invent.kde.org/packaging/craft/-/raw/master/setup/CraftBootstrap.py \
-                  -o /tmp/CraftBootstrap.py
+          echo "=== Install dependencies ==="
+          craft \
+            --options "okular.srcDir=/workspace" \
+            --install-deps \
+            okular
 
-                # 0 = ARM32
-                # 1 = ARM64
-                # 2 = x86_32
-                # 3 = x86_64
+          echo "=== Build Okular ==="
+          craft \
+            --options "okular.srcDir=/workspace" \
+            okular
 
-                printf "0\n\n" | python3 /tmp/CraftBootstrap.py \
-                  --prefix "$ROOT"
+          echo "=== Package APK ==="
+          craft \
+            --options "okular.srcDir=/workspace" \
+            --package \
+            okular
 
-              fi
+          echo "=== Find generated APK ==="
 
-              echo "=== Activate Craft ==="
+          APK=$(
+            find "$ROOT/tmp" \
+              -maxdepth 1 \
+              -type f \
+              -iname "*okular*.apk" \
+              ! -iname "*.signed.apk" \
+              -print -quit
+          )
 
-              source "$ROOT/craft/craftenv.sh"
+          if [ -z "$APK" ]; then
+            echo "APK not found."
+            exit 1
+          fi
 
-              echo "=== Verify Craft configuration ==="
+          echo "Found: $APK"
 
-              craft --version
+          # Preserve the original APK before signing.
+          cp "$APK" "$ROOT/tmp/Okular-ARMv7-unsigned.apk"
 
-              grep -E "^(ABI|BuildType|RepositoryUrl)" \
-                "$ROOT/etc/CraftSettings.ini"
+          echo "=== Verify APK ABI ==="
 
-              grep -q "^ABI = android-clang-arm32$" \
-                "$ROOT/etc/CraftSettings.ini"
+          unzip -Z1 "$APK" > /tmp/apk-files.txt
 
-              echo "=== Verify Android toolchain ==="
+          if ! grep -q "^lib/armeabi-v7a/" /tmp/apk-files.txt; then
+            echo "ARMv7 libraries are missing."
+            exit 1
+          fi
 
-              test -x "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          if grep -Eq "^lib/(arm64-v8a|x86|x86_64)/" /tmp/apk-files.txt; then
+            echo "Unexpected ABI found."
+            exit 1
+          fi
 
-              "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" \
-                --version
+          echo "ARMv7 verified."
 
-              echo "=== Locate Okular blueprint ==="
+          echo "=== Sign APK ==="
 
-              craft --search okular
+          BUILD_TOOLS=$(
+            find "$ANDROID_SDK_ROOT/build-tools" \
+              -mindepth 1 -maxdepth 1 -type d |
+            sort -V | tail -n 1
+          )
 
-              echo "=== Install dependencies ==="
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
 
-              craft \
-                --options "okular.srcDir=/workspace" \
-                --install-deps \
-                okular
+          test -x "$ZIPALIGN"
+          test -x "$APKSIGNER"
 
-              echo "=== Build Okular ==="
+          KEYSTORE="$ROOT/tmp/okular-debug.keystore"
+          ALIGNED="$ROOT/tmp/okular-aligned.apk"
+          SIGNED="$ROOT/tmp/Okular-ARMv7.apk"
 
-              craft \
-                --options "okular.srcDir=/workspace" \
-                okular
+          if [ ! -f "$KEYSTORE" ]; then
+            keytool -genkeypair \
+              -keystore "$KEYSTORE" \
+              -storepass android \
+              -keypass android \
+              -alias okular \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Okular ARMv7"
+          fi
 
-              echo "=== Package APK ==="
+          "$ZIPALIGN" -f -p 4 "$APK" "$ALIGNED"
 
-              craft \
-                --options "okular.srcDir=/workspace" \
-                --package \
-                okular
+          # IMPORTANT: Sign inside the persistent CraftRoot mount.
+          # Never write the signed APK directly into /workspace.
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$SIGNED" \
+            "$ALIGNED"
 
-              echo "=== Find generated APK ==="
+          "$APKSIGNER" verify --verbose "$SIGNED"
 
-              APK=$(
-                find "$ROOT/tmp" \
-                  -maxdepth 1 \
-                  -type f \
-                  -iname "*okular*.apk" \
-                  ! -iname "*.signed.apk" \
-                  -print -quit
-              )
+          echo "=== SIGNING SUCCESSFUL ==="
+          echo "Signed APK: $SIGNED"
 
-              if [ -z "$APK" ]; then
-                echo "Okular APK not found."
-                find "$ROOT/tmp" -maxdepth 3 -type f
-                exit 1
-              fi
+          CONTAINER_SCRIPT
+          DOCKER_STATUS=$?
+          set -e
 
-              echo "Found: $APK"
+          echo "docker_status=$DOCKER_STATUS" >> "$GITHUB_OUTPUT"
 
-              echo "=== Verify APK ABI ==="
+          exit "$DOCKER_STATUS"
 
-              unzip -Z1 "$APK" > /tmp/apk-files.txt
+      # Runs even if Docker build or signing fails.
+      - name: Recover APK from CraftRoot
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
 
-              if ! grep -q "^lib/armeabi-v7a/" /tmp/apk-files.txt; then
-                echo "ARMv7 libraries are missing."
-                exit 1
-              fi
+          ROOT="$RUNNER_TEMP/craft-root/tmp"
+          mkdir -p artifacts
 
-              if grep -Eq "^lib/(arm64-v8a|x86|x86_64)/" /tmp/apk-files.txt; then
-                echo "Unexpected ABI found."
-                exit 1
-              fi
+          SIGNED="$ROOT/Okular-ARMv7.apk"
+          UNSIGNED="$ROOT/Okular-ARMv7-unsigned.apk"
 
-              echo "ARMv7 verified."
+          if [ -s "$SIGNED" ]; then
+            cp "$SIGNED" artifacts/Okular-ARMv7.apk
+            echo "Recovered signed APK."
+          elif [ -s "$UNSIGNED" ]; then
+            cp "$UNSIGNED" artifacts/Okular-ARMv7-unsigned.apk
+            echo "Signing failed; recovered unsigned APK."
+          else
+            echo "No APK was found in CraftRoot."
+            find "$ROOT" -maxdepth 2 -type f -name "*.apk" -ls 2>/dev/null || true
+            exit 0
+          fi
 
-              echo "=== Sign APK ==="
-
-              BUILD_TOOLS=$(
-                find "$ANDROID_SDK_ROOT/build-tools" \
-                  -mindepth 1 -maxdepth 1 -type d |
-                sort -V | tail -n 1
-              )
-
-              ZIPALIGN="$BUILD_TOOLS/zipalign"
-              APKSIGNER="$BUILD_TOOLS/apksigner"
-
-              test -x "$ZIPALIGN"
-              test -x "$APKSIGNER"
-
-              mkdir -p "$ROOT/tmp"
-
-              KEYSTORE="$ROOT/tmp/okular-debug.keystore"
-              ALIGNED="$ROOT/tmp/okular-aligned.apk"
-
-              if [ ! -f "$KEYSTORE" ]; then
-                keytool -genkeypair \
-                  -keystore "$KEYSTORE" \
-                  -storepass android \
-                  -keypass android \
-                  -alias okular \
-                  -keyalg RSA \
-                  -keysize 2048 \
-                  -validity 10000 \
-                  -dname "CN=Okular ARMv7"
-              fi
-
-              "$ZIPALIGN" -f -p 4 "$APK" "$ALIGNED"
-
-              "$APKSIGNER" sign \
-                --ks "$KEYSTORE" \
-                --ks-pass pass:android \
-                --key-pass pass:android \
-                --out /workspace/artifacts/Okular-ARMv7.apk \
-                "$ALIGNED"
-
-              "$APKSIGNER" verify --verbose \
-                /workspace/artifacts/Okular-ARMv7.apk
-
-              echo "=== BUILD SUCCESSFUL ==="
-            '
+          ls -lh artifacts/
 
       - name: Save Craft cache
         if: always() && steps.craft-cache.outputs.cache-hit != 'true'
@@ -286,11 +293,12 @@ jobs:
           path: ${{ runner.temp }}/craft-root
           key: okular-armv7-craft-v1
 
+      # Upload even when signing fails, so the generated APK is not lost.
       - name: Upload APK
-        if: success()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Okular-Android-ARMv7
-          path: artifacts/Okular-ARMv7.apk
-          if-no-files-found: error
+          path: artifacts/*.apk
+          if-no-files-found: warn
           retention-days: 30
