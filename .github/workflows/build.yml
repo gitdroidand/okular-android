@@ -28,6 +28,32 @@ jobs:
           ref: ${{ github.head_ref || github.ref_name }}
           fetch-depth: 0
 
+      - name: Configure Git upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+
+          echo "Branch: $BRANCH"
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git fetch origin \
+              "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-${{ github.event.pull_request.number }}"
+            
+            git branch --set-upstream-to="origin/pr-${{ github.event.pull_request.number }}" \
+              "$BRANCH" || true
+          else
+            git fetch origin \
+              "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+
+            git branch --set-upstream-to="origin/$BRANCH" "$BRANCH"
+          fi
+
+          echo "=== Verify Git upstream ==="
+          git rev-parse --symbolic-full-name '@{u}'
+          git status
+
       - name: Restore Craft cache
         id: craft-cache
         uses: actions/cache/restore@v4
@@ -66,33 +92,13 @@ jobs:
 
               ROOT=/home/user/CraftRoot
 
-              echo "=== Fix Git repository ownership ==="
+              echo "=== Configure Git safe directory ==="
 
               git config --global --add safe.directory /workspace
 
-              BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+              echo "=== Verify Git repository ==="
 
-              if [ -z "$BRANCH" ]; then
-                echo "Git branch name is empty."
-                exit 1
-              fi
-
-              git -C /workspace checkout -B "$BRANCH" "$GITHUB_SHA"
-
-              if git -C /workspace fetch --no-tags origin \
-                "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then
-                echo "Remote branch fetched."
-              else
-                echo "Remote branch unavailable; using current commit."
-                git -C /workspace update-ref \
-                  "refs/remotes/origin/$BRANCH" "$GITHUB_SHA"
-              fi
-
-              git -C /workspace config "branch.$BRANCH.remote" origin
-              git -C /workspace config "branch.$BRANCH.merge" "refs/heads/$BRANCH"
-
-              echo "=== Verify Git upstream ==="
-
+              git -C /workspace rev-parse --show-toplevel
               git -C /workspace rev-parse --symbolic-full-name "@{u}"
               git -C /workspace status
 
@@ -239,6 +245,8 @@ jobs:
 
               test -x "$ZIPALIGN"
               test -x "$APKSIGNER"
+
+              mkdir -p "$ROOT/tmp"
 
               KEYSTORE="$ROOT/tmp/okular-debug.keystore"
               ALIGNED="$ROOT/tmp/okular-aligned.apk"
