@@ -1,0 +1,205 @@
+
+name: Okular Android ARMv7
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: okular-android-armv7-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Android ARMv7 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Okular
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Prepare build directories
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/okular-craft"
+          mkdir -p artifacts
+          chmod 777 "$RUNNER_TEMP/okular-craft"
+
+      - name: Build Okular using KDE Craft
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          docker pull invent-registry.kde.org/sysadmin/ci-images/android-qt611
+
+          docker run --rm \
+            --init \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -v "$RUNNER_TEMP/okular-craft:/home/user/CraftRoot" \
+            -w /workspace \
+            invent-registry.kde.org/sysadmin/ci-images/android-qt611 \
+            bash -euxo pipefail -c '
+
+              CRAFT_ROOT=/home/user/CraftRoot
+
+              echo "=== Initialize KDE Craft ==="
+
+              curl -fsSL \
+                https://invent.kde.org/packaging/craft/-/raw/master/setup/CraftBootstrap.py \
+                -o /tmp/CraftBootstrap.py
+
+              python3 /tmp/CraftBootstrap.py \
+                --prefix "$CRAFT_ROOT" \
+                --use-defaults
+
+              echo "=== Configure ARMv7 ABI ==="
+
+              SETTINGS="$CRAFT_ROOT/etc/CraftSettings.ini"
+
+              sed -i \
+                "/^\[General\]/,/^\[/{s/^ABI = .*/ABI = android-clang-arm32/;}" \
+                "$SETTINGS"
+
+              grep -A8 "^\[General\]" "$SETTINGS"
+
+              grep -q "^ABI = android-clang-arm32$" "$SETTINGS"
+
+              echo "=== Activate Craft ==="
+
+              source "$CRAFT_ROOT/craft/craftenv.sh"
+
+              craft --search okular
+
+              echo "=== Install dependencies ==="
+
+              craft \
+                --options "okular.srcDir=/workspace" \
+                --install-deps \
+                okular
+
+              echo "=== Compile Okular Mobile ==="
+
+              craft \
+                --options "okular.srcDir=/workspace" \
+                --no-cache \
+                okular
+
+              echo "=== Package APK ==="
+
+              craft \
+                --options "okular.srcDir=/workspace" \
+                --package \
+                okular
+
+              echo "=== Locate APK ==="
+
+              mkdir -p /workspace/artifacts
+
+              mapfile -t APKS < <(
+                find "$CRAFT_ROOT/tmp" \
+                  -maxdepth 1 \
+                  -type f \
+                  -name "*.apk" \
+                  ! -name "*.signed.apk"
+              )
+
+              if [ "${#APKS[@]}" -ne 1 ]; then
+                echo "Expected exactly one APK, found ${#APKS[@]}"
+                find "$CRAFT_ROOT/tmp" -maxdepth 2 -type f
+                exit 1
+              fi
+
+              APK="${APKS[0]}"
+
+              echo "APK: $APK"
+
+              echo "=== Verify ARMv7 ABI ==="
+
+              unzip -Z1 "$APK" > /tmp/apk-contents.txt
+
+              grep -q "^lib/armeabi-v7a/" /tmp/apk-contents.txt
+
+              if grep -Eq "^lib/(arm64-v8a|x86|x86_64)/" /tmp/apk-contents.txt; then
+                echo "Unexpected architecture found!"
+                exit 1
+              fi
+
+              echo "ARMv7 verified."
+
+              echo "=== Sign APK ==="
+
+              SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+
+              if [ -z "$SDK_ROOT" ]; then
+                echo "Android SDK environment not found."
+                exit 1
+              fi
+
+              BUILD_TOOLS="$SDK_ROOT/build-tools"
+
+              if [ -n "${ANDROID_BUILD_TOOLS_REVISION:-}" ] &&
+                 [ -d "$BUILD_TOOLS/$ANDROID_BUILD_TOOLS_REVISION" ]; then
+                BUILD_TOOLS="$BUILD_TOOLS/$ANDROID_BUILD_TOOLS_REVISION"
+              else
+                BUILD_TOOLS="$(
+                  find "$BUILD_TOOLS" \
+                    -mindepth 1 -maxdepth 1 -type d |
+                  sort -V | tail -n 1
+                )"
+              fi
+
+              ZIPALIGN="$BUILD_TOOLS/zipalign"
+              APKSIGNER="$BUILD_TOOLS/apksigner"
+
+              test -x "$ZIPALIGN"
+              test -x "$APKSIGNER"
+
+              KEYSTORE="$CRAFT_ROOT/tmp/okular-debug.keystore"
+              ALIGNED="$CRAFT_ROOT/tmp/okular-aligned.apk"
+              OUTPUT="/workspace/artifacts/Okular-ARMv7.apk"
+
+              keytool -genkeypair \
+                -keystore "$KEYSTORE" \
+                -storepass android \
+                -keypass android \
+                -alias okular \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Okular ARMv7"
+
+              "$ZIPALIGN" -f -p 4 "$APK" "$ALIGNED"
+
+              "$APKSIGNER" sign \
+                --ks "$KEYSTORE" \
+                --ks-pass pass:android \
+                --key-pass pass:android \
+                --out "$OUTPUT" \
+                "$ALIGNED"
+
+              "$APKSIGNER" verify --verbose "$OUTPUT"
+
+              echo "=== Final APK ==="
+
+              ls -lh "$OUTPUT"
+
+              echo "BUILD SUCCESSFUL"
+            '
+
+      - name: Upload ARMv7 APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Okular-Android-ARMv7
+          path: artifacts/Okular-ARMv7.apk
+          if-no-files-found: error
+          retention-days: 30
